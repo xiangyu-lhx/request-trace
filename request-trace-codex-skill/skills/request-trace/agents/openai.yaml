@@ -1,0 +1,4 @@
+interface:
+  display_name: "请求调用链追踪"
+  short_description: "交互确认请求与 patch 范围后，生成 Python 请求真实调用链报告。"
+  default_prompt: "使用 /request-trace，按提示提供请求、include 白名单、exclude 排除列表和输出目录，生成 JSON/HTML/Markdown 调用链报告。"

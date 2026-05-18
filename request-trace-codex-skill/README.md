@@ -14,10 +14,29 @@
 在本目录执行：
 
 ```bash
-bash install.sh
+
+
+
+  更稳一点，可以这样说：
+
+  请从 GitHub 安装 request-trace 这个 Codex skill：
+  https://github.com/xiangyu-lhx/request-trace/tree/main/request-trace-codex-skill
+
+  要求：
+  1. clone 仓库
+  2. 进入 request-trace-codex-skill 目录
+  3. 执行 bash install.sh
+  4. 安装到默认的 ~/.codex
+  5. 安装完成后检查 SKILL.md、request_trace.py、request-trace.md 是否存在
+  6. 告诉我需要重启 Codex 后才能使用
+
+
 ```
 
 安装后重启 Codex 会话，让新 skill/prompt 被重新加载。
+
+
+
 
 ## 使用
 

@@ -30,7 +30,7 @@ exclude: 默认（只控制报告展示，不影响真实数据捕获）
 output: traces/example
 ```
 
-`include` 决定实际捕获根；`exclude` 是 report-only，用于报告展示时折叠、弱化或隐藏噪声节点，不会阻止 wrapper 捕获真实 input/output。
+`include` 决定实际捕获根；`exclude` 是 report-only，用于报告展示时折叠、弱化或隐藏噪声节点，不会阻止 wrapper 捕获真实 input/output。脚本会在不改业务代码的前提下，额外捕获项目方法返回前的 Python frame 局部变量快照，并写入 `local_snapshots` / `data_story.real_locals`。
 
 如果目标项目没有 `scripts/request_trace.py`，让 Codex 先把 `~/.codex/skills/request-trace/scripts/request_trace.py` 复制到目标项目的 `scripts/request_trace.py`，再执行追踪。
 

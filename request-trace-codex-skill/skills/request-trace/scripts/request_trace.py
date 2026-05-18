@@ -18,6 +18,7 @@ import os
 import pkgutil
 import shlex
 import sys
+import textwrap
 import threading
 import time
 import traceback
@@ -55,8 +56,10 @@ SENSITIVE_KEYS = (
     "credential",
 )
 
-MAX_STRING = 600
-MAX_ITEMS = 30
+MAX_STRING = 2000
+MAX_ITEMS = 120
+MAX_LOCALS = 120
+MAX_LOCAL_SNAPSHOTS = 240
 
 _roots_var: contextvars.ContextVar[list[dict[str, Any]] | None] = contextvars.ContextVar(
     "request_trace_roots", default=None
@@ -73,6 +76,11 @@ _exclude: tuple[str, ...] = ()
 _capture_roots: tuple[str, ...] = ()
 _call_index_lock = threading.Lock()
 _call_index_counter = 0
+_profile_node_var: contextvars.ContextVar[dict[str, Any] | None] = contextvars.ContextVar(
+    "request_trace_profile_node", default=None
+)
+_frame_node_map: dict[int, tuple[Any, dict[str, Any]]] = {}
+_previous_trace: Any = None
 
 LOG_METHOD_NAMES = {
     "log",
@@ -197,6 +205,25 @@ def safe_serialize(value: Any, depth: int = 0) -> Any:
         return result
     module_name = type(value).__module__
     type_name = f"{module_name}.{type(value).__name__}"
+    if (
+        depth < 4
+        and _is_included_module(module_name)
+        and hasattr(value, "__dict__")
+        and not isinstance(value, type)
+    ):
+        attrs: dict[str, Any] = {}
+        try:
+            raw_attrs = vars(value)
+        except Exception:
+            raw_attrs = {}
+        for index, (key, item) in enumerate(raw_attrs.items()):
+            if index >= MAX_ITEMS:
+                attrs["..."] = f"{len(raw_attrs) - MAX_ITEMS} more attrs"
+                break
+            if str(key).startswith("_") or _is_noise_key(key):
+                continue
+            attrs[str(key)] = safe_serialize(_mask_if_sensitive(key, item), depth + 1)
+        return {"type": type_name, "attrs": attrs, "repr": _safe_repr(value, 180)}
     if any(marker in type_name.lower() for marker in ("request", "session", "runner", "client", "model")):
         safe_fields: dict[str, Any] = {"type": type_name}
         for attr in ("app_name", "user_id", "session_id", "name", "path", "url"):
@@ -226,13 +253,93 @@ def _serialize_call(func: Any, args: tuple[Any, ...], kwargs: dict[str, Any]) ->
         }
 
 
+def _serialize_frame_locals(frame_locals: dict[str, Any]) -> dict[str, Any]:
+    serialized: dict[str, Any] = {}
+    for index, (key, value) in enumerate(frame_locals.items()):
+        if index >= MAX_LOCALS:
+            serialized["..."] = f"{len(frame_locals) - MAX_LOCALS} more locals"
+            break
+        if key.startswith("__") or key in {"args", "kwargs"} or _is_noise_key(key):
+            continue
+        serialized[key] = safe_serialize(_mask_if_sensitive(key, value))
+    return serialized
+
+
+def _node_matches_frame(node: dict[str, Any], frame: Any) -> bool:
+    module_name = frame.f_globals.get("__name__", "")
+    if module_name != node.get("module"):
+        return False
+    func_name = frame.f_code.co_name
+    node_name = str(node.get("name", ""))
+    return node_name == func_name or node_name.endswith("." + func_name)
+
+
+def _record_local_snapshot(node: dict[str, Any], frame: Any, event: str, arg: Any) -> None:
+    snapshots = node.setdefault("local_snapshots", [])
+    code = frame.f_code
+    snapshot = {
+        "event": event,
+        "lineno": frame.f_lineno,
+        "function": code.co_name,
+        "filename": code.co_filename,
+        "locals": _serialize_frame_locals(frame.f_locals),
+        "return_value": safe_serialize(arg) if event == "return" else None,
+        "exception": safe_serialize(arg) if event == "exception" else None,
+    }
+    snapshots.append(snapshot)
+    if len(snapshots) > MAX_LOCAL_SNAPSHOTS:
+        del snapshots[:-MAX_LOCAL_SNAPSHOTS]
+
+
+def _trace_callback(frame: Any, event: str, arg: Any) -> Any:
+    try:
+        if event == "call":
+            node = _profile_node_var.get()
+            if node is not None and _node_matches_frame(node, frame):
+                _frame_node_map[id(frame)] = (frame, node)
+                _record_local_snapshot(node, frame, event, arg)
+                return _trace_callback
+        elif event in {"line", "return", "exception"}:
+            mapped = _frame_node_map.get(id(frame))
+            if mapped is not None and mapped[0] is frame:
+                node = mapped[1]
+                _record_local_snapshot(node, frame, event, arg)
+                if event in {"return", "exception"}:
+                    _frame_node_map.pop(id(frame), None)
+    finally:
+        previous = _previous_trace
+        if previous is not None and previous is not _trace_callback:
+            try:
+                previous(frame, event, arg)
+            except Exception:
+                pass
+    return _trace_callback
+
+
+def install_frame_data_capture() -> Any:
+    global _previous_trace
+    _frame_node_map.clear()
+    _previous_trace = sys.gettrace()
+    sys.settrace(_trace_callback)
+    threading.settrace(_trace_callback)
+    return _previous_trace
+
+
+def restore_frame_data_capture(previous: Any) -> None:
+    global _previous_trace
+    sys.settrace(previous)
+    threading.settrace(previous)
+    _previous_trace = None
+    _frame_node_map.clear()
+
+
 def _is_complex(func: Any) -> bool:
     key = id(func)
     if key in _complex_cache:
         return _complex_cache[key]
     try:
         source = inspect.getsource(func)
-        tree = ast.parse(source)
+        tree = ast.parse(textwrap.dedent(source))
     except Exception:
         _complex_cache[key] = False
         return False
@@ -295,6 +402,7 @@ def _make_node(func: Any, args: tuple[Any, ...], kwargs: dict[str, Any]) -> dict
         "duration_ms": 0,
         "children": [],
         "field_flow": [],
+        "local_snapshots": [],
         "description": {},
         "error": None,
         "_complex_hint": _is_complex(func),
@@ -320,6 +428,7 @@ def _leave_node(token: contextvars.Token, node: dict[str, Any], started_at: floa
 def _record_sync(func: Any, args: tuple[Any, ...], kwargs: dict[str, Any]) -> Any:
     node = _make_node(func, args, kwargs)
     token = _enter_node(node)
+    profile_token = _profile_node_var.set(node)
     started_at = time.perf_counter()
     try:
         result = func(*args, **kwargs)
@@ -329,12 +438,14 @@ def _record_sync(func: Any, args: tuple[Any, ...], kwargs: dict[str, Any]) -> An
         node["error"] = safe_serialize(exc)
         raise
     finally:
+        _profile_node_var.reset(profile_token)
         _leave_node(token, node, started_at)
 
 
 async def _record_async(func: Any, args: tuple[Any, ...], kwargs: dict[str, Any]) -> Any:
     node = _make_node(func, args, kwargs)
     token = _enter_node(node)
+    profile_token = _profile_node_var.set(node)
     started_at = time.perf_counter()
     try:
         result = await func(*args, **kwargs)
@@ -344,6 +455,7 @@ async def _record_async(func: Any, args: tuple[Any, ...], kwargs: dict[str, Any]
         node["error"] = safe_serialize(exc)
         raise
     finally:
+        _profile_node_var.reset(profile_token)
         _leave_node(token, node, started_at)
 
 
@@ -710,6 +822,7 @@ def _first_story_sample(samples: list[dict[str, str]]) -> dict[str, str] | None:
 
 def _matched_transform_edges(
     real_input: list[dict[str, str]],
+    real_locals: list[dict[str, str]],
     real_output: list[dict[str, str]],
     has_error: bool,
 ) -> list[dict[str, str]]:
@@ -721,6 +834,42 @@ def _matched_transform_edges(
             "label": "同一方法内：真实输入 → 真实异常",
         }]
     edges: list[dict[str, str]] = []
+    for input_item in real_input:
+        if _is_metadata_path(input_item.get("path", "")):
+            continue
+        input_value = input_item.get("value", "")
+        if not _is_meaningful_sample(input_value):
+            continue
+        for local_item in real_locals:
+            if _is_metadata_path(local_item.get("path", "")):
+                continue
+            if input_value == local_item.get("value", "") and _is_meaningful_sample(input_value):
+                edges.append({
+                    "from": input_item.get("path", ""),
+                    "to": local_item.get("path", ""),
+                    "label": "同一方法内：真实输入出现在返回前局部变量",
+                })
+                break
+        if len(edges) >= 3:
+            break
+    for local_item in real_locals:
+        if _is_metadata_path(local_item.get("path", "")):
+            continue
+        local_value = local_item.get("value", "")
+        if not _is_meaningful_sample(local_value):
+            continue
+        for output_item in real_output:
+            if _is_metadata_path(output_item.get("path", "")):
+                continue
+            if local_value == output_item.get("value", "") and _is_meaningful_sample(local_value):
+                edges.append({
+                    "from": local_item.get("path", ""),
+                    "to": output_item.get("path", ""),
+                    "label": "同一方法内：返回前局部变量出现在真实输出",
+                })
+                break
+        if len(edges) >= 5:
+            break
     for input_item in real_input:
         if _is_metadata_path(input_item.get("path", "")):
             continue
@@ -743,12 +892,32 @@ def _matched_transform_edges(
     return edges
 
 
+def _latest_local_snapshot(node: dict[str, Any]) -> dict[str, Any]:
+    snapshots = node.get("local_snapshots") or []
+    for snapshot in reversed(snapshots):
+        if snapshot.get("locals"):
+            return snapshot
+    return {}
+
+
+def _combined_local_values(node: dict[str, Any]) -> dict[str, Any]:
+    combined: dict[str, Any] = {}
+    for snapshot in node.get("local_snapshots") or []:
+        for key, value in (snapshot.get("locals") or {}).items():
+            combined[key] = value
+    return combined
+
+
 def build_data_story(node: dict[str, Any], action: str, why: str) -> dict[str, Any]:
     real_input = _field_samples(node.get("input"), "input", 10)
+    combined_locals = _combined_local_values(node)
+    real_locals = _field_samples(combined_locals, "locals", 60) if combined_locals else []
     real_output = _field_samples(node.get("output"), "output", 10)
     limitations: list[str] = []
     if not real_input:
         limitations.append("本次 trace 未捕获到真实输入")
+    if not real_locals:
+        limitations.append("本次 trace 未捕获到函数返回前局部变量快照")
     if node.get("error"):
         real_output = [{
             "path": "error",
@@ -758,8 +927,9 @@ def build_data_story(node: dict[str, Any], action: str, why: str) -> dict[str, A
         limitations.append("本次 trace 未捕获到真实输出")
 
     steps: list[dict[str, Any]] = []
-    diagram: list[dict[str, str]] = _matched_transform_edges(real_input, real_output, bool(node.get("error")))
+    diagram: list[dict[str, str]] = _matched_transform_edges(real_input, real_locals, real_output, bool(node.get("error")))
     first_input = _first_story_sample(real_input)
+    first_local = _first_story_sample(real_locals)
     first_output = _first_story_sample(real_output)
     if real_input and real_output:
         if diagram:
@@ -776,6 +946,44 @@ def build_data_story(node: dict[str, Any], action: str, why: str) -> dict[str, A
                         "evidence": "runtime_input + runtime_output",
                     }
                 )
+        elif real_locals:
+            local_item = first_local or real_locals[0]
+            from_path = (first_input or real_input[0])["path"]
+            to_path = (first_output or real_output[0])["path"]
+            diagram = [
+                {
+                    "from": from_path,
+                    "to": local_item["path"],
+                    "label": "同一方法内：执行过程中捕获到真实局部变量",
+                },
+                {
+                    "from": local_item["path"],
+                    "to": to_path,
+                    "label": "同一方法内：局部变量快照与真实输出共同说明返回边界",
+                },
+            ]
+            steps.append(
+                {
+                    "step": 1,
+                    "action": "本次 trace 捕获到了这个方法返回前的真实局部变量快照",
+                    "from": from_path,
+                    "to": local_item["path"],
+                    "real_value": local_item["value"],
+                    "why": "局部变量是这个方法执行期间真实存在的数据，比只看调用链更接近方法内部实际处理。",
+                    "evidence": "runtime_input + frame_locals",
+                }
+            )
+            steps.append(
+                {
+                    "step": 2,
+                    "action": "本次 trace 同时捕获到了这个方法的真实输出",
+                    "from": local_item["path"],
+                    "to": to_path,
+                    "real_value": (first_output or real_output[0])["value"],
+                    "why": "输出是方法交给上层的真实结果；结合局部变量快照可以看到返回前方法内部有哪些请求数据。",
+                    "evidence": "frame_locals + runtime_output",
+                }
+            )
         else:
             steps.append(
                 {
@@ -792,18 +1000,38 @@ def build_data_story(node: dict[str, Any], action: str, why: str) -> dict[str, A
         if node.get("field_flow"):
             limitations.append("本方法存在字段传给子调用的线索，但这属于调用间传递，不放进数据处理图")
     elif not steps and real_input:
-        steps.append(
-            {
-                "step": 1,
-                "action": "本次 trace 只捕获到这个方法自己的真实输入，没有捕获到可展示的真实输出",
+        if real_locals:
+            local_item = first_local or real_locals[0]
+            diagram = [{
                 "from": (first_input or real_input[0])["path"],
-                "to": "本次 trace 未捕获到真实输出",
-                "real_value": (first_input or real_input[0])["value"],
-                "why": "没有真实输出就不能画输入到输出的数据变化图；这里不使用子调用关系冒充数据处理。",
-                "evidence": "runtime_input",
-            }
-        )
-        limitations.append("本方法未捕获到真实输出，数据处理图不展示调用关系")
+                "to": local_item["path"],
+                "label": "同一方法内：真实输入与返回前局部变量快照",
+            }]
+            steps.append(
+                {
+                    "step": 1,
+                    "action": "本次 trace 捕获到真实输入和返回前局部变量",
+                    "from": (first_input or real_input[0])["path"],
+                    "to": local_item["path"],
+                    "real_value": local_item["value"],
+                    "why": "虽然没有可展示输出，但局部变量快照能说明这个方法执行期间实际握有哪些请求数据。",
+                    "evidence": "runtime_input + frame_locals",
+                }
+            )
+            limitations.append("本方法未捕获到真实输出，但已捕获返回前局部变量快照")
+        else:
+            steps.append(
+                {
+                    "step": 1,
+                    "action": "本次 trace 只捕获到这个方法自己的真实输入，没有捕获到可展示的真实输出",
+                    "from": (first_input or real_input[0])["path"],
+                    "to": "本次 trace 未捕获到真实输出",
+                    "real_value": (first_input or real_input[0])["value"],
+                    "why": "没有真实输出就不能画输入到输出的数据变化图；这里不使用子调用关系冒充数据处理。",
+                    "evidence": "runtime_input",
+                }
+            )
+            limitations.append("本方法未捕获到真实输出，数据处理图不展示调用关系")
     elif not steps and real_output:
         steps.append(
             {
@@ -834,6 +1062,8 @@ def build_data_story(node: dict[str, Any], action: str, why: str) -> dict[str, A
     plain_summary = f"这个方法在本次请求里主要做一件事：{action}"
     if first_input:
         plain_summary += f" 它先拿到 `{first_input['path']}` 这个真实数据。"
+    if first_local:
+        plain_summary += f" 执行返回前，trace 还抓到了 `{first_local['path']}` 这个真实局部变量。"
     if node.get("error"):
         plain_summary += " 本次执行最后记录到了真实异常。"
     elif first_output:
@@ -842,6 +1072,8 @@ def build_data_story(node: dict[str, Any], action: str, why: str) -> dict[str, A
     return {
         "plain_summary": plain_summary,
         "real_input": real_input,
+        "real_locals": real_locals,
+        "local_snapshot_count": len(node.get("local_snapshots") or []),
         "transform_steps": steps,
         "diagram": diagram,
         "real_output": real_output,
@@ -861,6 +1093,202 @@ def _first_sentence(text: str | None, limit: int = 160) -> str:
     return cleaned[:limit]
 
 
+def _ast_text(node: ast.AST, limit: int = 160) -> str:
+    try:
+        text = ast.unparse(node)
+    except Exception:
+        text = type(node).__name__
+    text = " ".join(text.split())
+    return text[:limit] + ("..." if len(text) > limit else "")
+
+
+def _names_in_ast(node: ast.AST) -> list[str]:
+    names: list[str] = []
+    for child in ast.walk(node):
+        if isinstance(child, ast.Name) and child.id not in names:
+            names.append(child.id)
+        elif isinstance(child, ast.arg) and child.arg not in names:
+            names.append(child.arg)
+        elif isinstance(child, ast.Attribute) and child.attr not in names:
+            names.append(child.attr)
+    return names[:16]
+
+
+def _target_names(target: ast.AST) -> list[str]:
+    if isinstance(target, ast.Name):
+        return [target.id]
+    if isinstance(target, ast.Attribute):
+        return [target.attr]
+    if isinstance(target, (ast.Tuple, ast.List)):
+        names: list[str] = []
+        for item in target.elts:
+            names.extend(_target_names(item))
+        return names
+    return []
+
+
+def _step_meaning_from_statement(stmt: ast.stmt) -> str:
+    if isinstance(stmt, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
+        return "这一步把计算出来的数据放进变量，后面的代码会继续用它。"
+    if isinstance(stmt, ast.Return):
+        return "这一步决定这个方法最终交给上层的结果。"
+    if isinstance(stmt, ast.If):
+        return "这一步根据当前数据选择不同处理路径。"
+    if isinstance(stmt, (ast.For, ast.AsyncFor, ast.While)):
+        return "这一步会重复处理一组数据或持续等待某个条件。"
+    if isinstance(stmt, ast.Try):
+        return "这一步把可能失败的处理包起来，失败时会走异常处理逻辑。"
+    if isinstance(stmt, (ast.With, ast.AsyncWith)):
+        return "这一步在一个受控上下文中处理数据，通常用于资源、连接或运行时环境管理。"
+    if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call):
+        return "这一步执行一个动作；如果它没有直接返回给上层，影响通常体现在局部变量、副作用或后续调用里。"
+    return "这一步是源码中的一个处理步骤，需要结合本次运行数据理解它的作用。"
+
+
+def _extract_source_logic_steps(func: Any) -> list[dict[str, Any]]:
+    try:
+        source = textwrap.dedent(inspect.getsource(func))
+        tree = ast.parse(source)
+    except Exception:
+        return []
+    function_node = next(
+        (item for item in tree.body if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef))),
+        None,
+    )
+    if function_node is None:
+        return []
+    steps: list[dict[str, Any]] = []
+    for stmt in function_node.body:
+        if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Constant) and isinstance(stmt.value.value, str):
+            continue
+        writes: list[str] = []
+        reads: list[str] = []
+        kind = type(stmt).__name__
+        if isinstance(stmt, ast.Assign):
+            for target in stmt.targets:
+                writes.extend(_target_names(target))
+            reads = _names_in_ast(stmt.value)
+            kind = "assign"
+        elif isinstance(stmt, ast.AnnAssign):
+            writes = _target_names(stmt.target)
+            reads = _names_in_ast(stmt.value) if stmt.value else []
+            kind = "assign"
+        elif isinstance(stmt, ast.AugAssign):
+            writes = _target_names(stmt.target)
+            reads = _names_in_ast(stmt.value) + _target_names(stmt.target)
+            kind = "assign"
+        elif isinstance(stmt, ast.Return):
+            reads = _names_in_ast(stmt.value) if stmt.value else []
+            kind = "return"
+        elif isinstance(stmt, ast.If):
+            reads = _names_in_ast(stmt.test)
+            kind = "branch"
+        elif isinstance(stmt, (ast.For, ast.AsyncFor)):
+            writes = _target_names(stmt.target)
+            reads = _names_in_ast(stmt.iter)
+            kind = "loop"
+        elif isinstance(stmt, ast.While):
+            reads = _names_in_ast(stmt.test)
+            kind = "loop"
+        elif isinstance(stmt, ast.Try):
+            reads = _names_in_ast(stmt)
+            kind = "try"
+        elif isinstance(stmt, (ast.With, ast.AsyncWith)):
+            reads = _names_in_ast(stmt)
+            kind = "context"
+        elif isinstance(stmt, ast.Expr):
+            reads = _names_in_ast(stmt)
+            kind = "call" if isinstance(stmt.value, ast.Call) else "expr"
+        steps.append(
+            {
+                "step": len(steps) + 1,
+                "kind": kind,
+                "source": _ast_text(stmt),
+                "reads": list(dict.fromkeys(reads))[:10],
+                "writes": list(dict.fromkeys(writes))[:10],
+                "meaning": _step_meaning_from_statement(stmt),
+            }
+        )
+        if len(steps) >= 12:
+            break
+    return steps
+
+
+def _samples_for_logic(node: dict[str, Any]) -> list[dict[str, str]]:
+    story = node.get("data_story") or {}
+    samples: list[dict[str, str]] = []
+    samples.extend(story.get("real_input") or [])
+    samples.extend(story.get("real_locals") or [])
+    samples.extend(story.get("real_output") or [])
+    if node.get("error"):
+        samples.extend(_field_samples(node.get("error"), "error", 8))
+    return samples
+
+
+def _runtime_evidence_for_names(names: list[str], samples: list[dict[str, str]]) -> list[dict[str, str]]:
+    evidence: list[dict[str, str]] = []
+    lowered_names = [name.lower() for name in names if name and name not in {"self", "cls"}]
+    for sample in samples:
+        path = str(sample.get("path", ""))
+        path_lower = path.lower()
+        if any(name == path_lower.split(".")[-1] or name in path_lower for name in lowered_names):
+            evidence.append({"path": path, "value": str(sample.get("value", ""))})
+        if len(evidence) >= 5:
+            break
+    return evidence
+
+
+def build_logic_story(node: dict[str, Any], func: Any) -> dict[str, Any]:
+    code_steps = _extract_source_logic_steps(func) if func is not None else []
+    samples = _samples_for_logic(node)
+    runtime_steps: list[dict[str, Any]] = []
+    for step in code_steps:
+        names = list(dict.fromkeys((step.get("reads") or []) + (step.get("writes") or [])))
+        evidence = _runtime_evidence_for_names(names, samples)
+        runtime_steps.append(
+            {
+                "step": step["step"],
+                "code_logic": step["meaning"],
+                "source": step["source"],
+                "runtime_evidence": evidence,
+                "plain_explanation": _plain_logic_explanation(step, evidence),
+            }
+        )
+    if not runtime_steps:
+        runtime_steps.append(
+            {
+                "step": 1,
+                "code_logic": "本次 trace 没拿到这个方法的源码步骤，只能结合运行时数据解释。",
+                "source": "源码不可用",
+                "runtime_evidence": samples[:5],
+                "plain_explanation": "源码不可用时，报告只展示本次真实输入、返回前局部变量和输出，不编造代码逻辑。",
+            }
+        )
+    return {
+        "plain_summary": _combined_logic_summary(node, runtime_steps),
+        "code_runtime_steps": runtime_steps,
+        "data_points_used": samples[:12],
+    }
+
+
+def _plain_logic_explanation(step: dict[str, Any], evidence: list[dict[str, str]]) -> str:
+    if evidence:
+        evidence_text = "；".join(f"{item['path']}={item['value']}" for item in evidence[:3])
+        return f"代码这一步的作用是：{step['meaning']} 本次运行时能看到的真实数据是：{evidence_text}。"
+    return f"代码这一步的作用是：{step['meaning']} 本次 trace 没在 input/locals/output 里找到同名字段，但源码步骤仍然真实存在。"
+
+
+def _combined_logic_summary(node: dict[str, Any], runtime_steps: list[dict[str, Any]]) -> str:
+    data_story = node.get("data_story") or {}
+    input_count = len(data_story.get("real_input") or [])
+    local_count = len(data_story.get("real_locals") or [])
+    output_count = len(data_story.get("real_output") or [])
+    return (
+        f"这个方法的解释按源码顺序展开：先看代码每一步想做什么，再把本次请求捕获到的 "
+        f"{input_count} 个输入字段、{local_count} 个返回前局部变量、{output_count} 个输出字段填进去。"
+    )
+
+
 def _source_features(func: Any) -> dict[str, Any]:
     features: dict[str, Any] = {
         "doc": _first_sentence(inspect.getdoc(func)),
@@ -874,7 +1302,7 @@ def _source_features(func: Any) -> dict[str, Any]:
     }
     try:
         source = inspect.getsource(func)
-        tree = ast.parse(source)
+        tree = ast.parse(textwrap.dedent(source))
     except Exception:
         return features
 
@@ -1046,6 +1474,7 @@ def describe_node(node: dict[str, Any]) -> None:
         "confidence": confidence,
     }
     node["data_story"] = build_data_story(node, action, why)
+    node["logic_story"] = build_logic_story(node, func)
 
 
 def finalize_node_types(nodes: list[dict[str, Any]], is_root: bool = True) -> None:
@@ -1095,6 +1524,7 @@ def render_md_node(node: dict[str, Any], depth: int = 0) -> list[str]:
     marker = ""
     description = node.get("description") or {}
     data_story = node.get("data_story") or {}
+    logic_story = node.get("logic_story") or {}
     if node["type"] == "leaf":
         marker = " <span style=\"color:red\">（叶子方法 🔴）</span>"
     elif node["type"] == "complex":
@@ -1106,12 +1536,31 @@ def render_md_node(node: dict[str, Any], depth: int = 0) -> list[str]:
         f"{indent}简介：{node['type']}，耗时 {node['duration_ms']} ms，parent #{node.get('parent_call_index') or 'root'}",
         f"{indent}一句话：{data_story.get('plain_summary') or description.get('summary', '无法从本次 trace 判断。')}",
     ]
+    if logic_story:
+        lines.append(f"{indent}代码逻辑 + 本次运行数据：")
+        lines.append(f"{indent}- {logic_story.get('plain_summary', '无法从本次 trace 判断。')}")
+        for step in logic_story.get("code_runtime_steps", [])[:10]:
+            lines.append(f"{indent}- 第 {step.get('step')} 步：{step.get('plain_explanation')}")
+            lines.append(f"{indent}  源码：`{step.get('source')}`")
+            evidence = step.get("runtime_evidence") or []
+            if evidence:
+                lines.append(f"{indent}  本次真实数据：")
+                for item in evidence[:4]:
+                    lines.append(f"{indent}  - `{item.get('path')}` = `{item.get('value')}`")
+            else:
+                lines.append(f"{indent}  本次真实数据：没有找到同名 input/locals/output 字段")
     lines.append(f"{indent}它拿到的真实数据：")
     if data_story.get("real_input"):
         for item in data_story["real_input"]:
             lines.append(f"{indent}- `{item.get('path')}` = `{item.get('value')}`")
     else:
         lines.append(f"{indent}- 本次 trace 未捕获到真实输入")
+    lines.append(f"{indent}返回前局部变量快照：")
+    if data_story.get("real_locals"):
+        for item in data_story["real_locals"]:
+            lines.append(f"{indent}- `{item.get('path')}` = `{item.get('value')}`")
+    else:
+        lines.append(f"{indent}- 本次 trace 未捕获到返回前局部变量")
     if data_story.get("diagram"):
         lines.append(f"{indent}数据处理图：")
         for edge in data_story["diagram"]:
@@ -1191,10 +1640,12 @@ def write_markdown(out_dir: Path, report: dict[str, Any]) -> None:
         f"- 请求：`{report['request']['method']} {report['request']['url']}`",
         f"- include：`{', '.join(report['include'])}`",
         f"- capture roots：`{', '.join(capture_roots)}`",
+        f"- data capture：`{report.get('data_capture_mode', 'boundary_only')}`",
         f"- exclude：已配置 `{len(report['exclude'])}` 个 report-only 展示规则",
         f"- exclude 语义：`{report.get('exclude_semantics', 'report_only')}`（只影响报告展示提示，不影响真实数据捕获）",
         f"- 报告展示已隐藏 exclude 命中节点：`{hidden_count}` 个；完整捕获链路仍保留在 `request_trace.json`",
         f"- HTTP 状态：`{report['response']['status_code']}`",
+        f"- 捕获到返回前局部变量的方法数：`{data_capture.get('nodes_with_frame_locals', 0)}`",
         "",
     ]
     if data_capture.get("should_warn_user"):
@@ -1286,6 +1737,28 @@ def _html_steps(items: list[dict[str, Any]]) -> str:
     return "<ol class=\"steps\">" + "\n".join(rendered) + "</ol>"
 
 
+def _html_logic_story(story: dict[str, Any]) -> str:
+    if not story:
+        return "<p class=\"empty\">本次 trace 未生成代码逻辑解释</p>"
+    rendered = []
+    for step in story.get("code_runtime_steps", [])[:10]:
+        evidence = step.get("runtime_evidence") or []
+        evidence_html = _html_samples(evidence, "没有找到同名 input/locals/output 字段")
+        rendered.append(
+            "<li>"
+            f"<p><strong>第 {html.escape(str(step.get('step', '')))} 步：</strong>{html.escape(str(step.get('plain_explanation', '')))}</p>"
+            f"<p><strong>源码：</strong><code>{html.escape(str(step.get('source', '')))}</code></p>"
+            f"<div><strong>本次真实数据：</strong>{evidence_html}</div>"
+            "</li>"
+        )
+    return (
+        f"<p class=\"plain-summary\">{html.escape(str(story.get('plain_summary', '')))}</p>"
+        + "<ol class=\"steps logic-steps\">"
+        + "\n".join(rendered)
+        + "</ol>"
+    )
+
+
 def _html_diagram(items: list[dict[str, Any]]) -> str:
     if not items:
         return "<p class=\"empty\">本方法没有捕获到同一方法内的真实输入到真实输出变化；这里不使用调用关系冒充数据处理图</p>"
@@ -1299,12 +1772,17 @@ def _html_diagram(items: list[dict[str, Any]]) -> str:
 
 def render_data_story_html(node: dict[str, Any]) -> str:
     story = node.get("data_story") or {}
+    logic_story = node.get("logic_story") or {}
     terms = story.get("plain_terms") or []
     limitations = story.get("limitations") or []
     return f"""
   <section class="data-story">
     <h3>这个方法到底在干嘛</h3>
     <p class="plain-summary">{html.escape(str(story.get('plain_summary') or '无法从本次 trace 判断。'))}</p>
+    <div>
+      <h4>代码逻辑 + 本次运行数据</h4>
+      {_html_logic_story(logic_story)}
+    </div>
     <div class="story-grid">
       <div>
         <h4>它拿到的真实数据</h4>
@@ -1314,6 +1792,10 @@ def render_data_story_html(node: dict[str, Any]) -> str:
         <h4>它交出的真实结果</h4>
         {_html_samples(story.get('real_output') or [], '本次 trace 未捕获到真实输出')}
       </div>
+    </div>
+    <div>
+      <h4>返回前局部变量快照</h4>
+      {_html_samples(story.get('real_locals') or [], '本次 trace 未捕获到返回前局部变量')}
     </div>
     <div>
       <h4>数据处理图</h4>
@@ -1530,10 +2012,19 @@ def build_data_capture_summary(
     flat = flatten_nodes(nodes)
     total = len(flat)
     with_diagram = 0
+    with_locals = 0
+    with_line_snapshots = 0
+    with_any_runtime_data = 0
     limitation_counts: dict[str, int] = {}
     examples: list[dict[str, Any]] = []
     for node in flat:
         story = node.get("data_story") or {}
+        if story.get("real_locals"):
+            with_locals += 1
+        if any(snapshot.get("event") == "line" for snapshot in node.get("local_snapshots") or []):
+            with_line_snapshots += 1
+        if node.get("input") or node.get("output") is not None or node.get("error") or node.get("local_snapshots"):
+            with_any_runtime_data += 1
         if story.get("diagram"):
             with_diagram += 1
             continue
@@ -1553,21 +2044,27 @@ def build_data_capture_summary(
     return {
         "total_nodes": total,
         "nodes_with_data_diagram": with_diagram,
+        "nodes_with_frame_locals": with_locals,
+        "nodes_with_line_snapshots": with_line_snapshots,
+        "nodes_with_any_runtime_data": with_any_runtime_data,
+        "python_observable_data_complete": with_any_runtime_data == total,
         "nodes_without_data_diagram": without_diagram,
         "nodes_without_data_diagram_percent": percent,
-        "should_warn_user": without_diagram > 0,
+        "should_warn_user": with_any_runtime_data < total,
         "why": [
-            "request-trace 默认只捕获方法边界上的真实 input、output 和 error，不会自动读取方法内部局部变量、临时 dict/list 的每一步变化。",
+            "request-trace 会捕获方法边界上的真实 input、output 和 error。",
+            "本版本已在不改业务代码的前提下升级为 line-level frame locals 捕获：每个项目方法在 call/line/return/exception 事件都会尽量抓取局部变量快照，并写入 local_snapshots / data_story.real_locals。",
             "本版本中 exclude 只用于报告展示提示，不再限制 wrapper 捕获；命中 exclude 的方法如果进入捕获根，仍会采集真实输入和输出。",
             "include 会被换算成 capture roots 后决定实际捕获根；如果真实数据处理发生在 capture roots 外，报告仍无法拿到那部分方法边界数据。",
-            "如果方法返回的是复杂对象、运行时对象或无法安全序列化的对象，报告会保守展示可序列化字段，无法证明字段级变化。",
+            "如果数据存在于 C 扩展、第三方库内部、异步任务结束后的另一个执行上下文，或对象无法安全序列化，报告会保守展示可序列化字段，无法保证拿到每一个内部字节。",
             "如果一个方法只是把数据继续交给子方法，调用关系不会被画成数据处理图，因为那不等于当前方法内部真的改变了数据。",
         ],
         "how_to_get_more_data": [
             "把 include 指到项目捕获根，例如使用 src，或使用 src.runtime,src.business,src.platform；不要再把 exclude 当成捕获开关，它只负责报告展示清晰度。",
             "让关键处理方法的入参和返回值尽量是可安全序列化的 dict、list、Pydantic model 或 dataclass，避免只返回数据库连接、服务对象、runner、session 等运行时对象。",
-            "把关键的数据转换步骤拆成有明确入参和返回值的小方法；request-trace 才能在方法边界捕获到“转换前”和“转换后”的真实数据。",
-            "如果必须观察函数内部局部变量，需要为指定函数增加定点 probe/snapshot，而不是依赖普通调用链 wrapper；probe 应只针对用户确认的函数和字段，避免泄露敏感数据。",
+            "如果仍缺少关键字段，优先检查这些字段是否只存在于第三方库或 C 扩展内部；普通 Python 项目函数的返回前 locals 已由本 skill 自动捕获。",
+            "把关键的数据转换步骤拆成有明确入参、局部变量名和返回值的小方法；request-trace 才能在方法边界和返回前 locals 中捕获到更清晰的真实数据。",
+            "当前默认已经启用 line-level trace；如果仍缺少字段，通常说明数据没有停留在 Python 局部变量、入参或返回值里，或被安全序列化策略截断。",
             "如果字段太大或被截断，可以在工具配置里提高安全序列化长度，或只对白名单字段做完整捕获。",
         ],
         "include": list(include),
@@ -1741,6 +2238,7 @@ def write_html(out_dir: Path, report: dict[str, Any]) -> None:
         <p><strong>Request:</strong> {html.escape(report['request']['method'])} {html.escape(report['request']['url'])}</p>
         <p><strong>Include:</strong> {html.escape(', '.join(report['include']))}</p>
         <p><strong>Capture roots:</strong> {html.escape(', '.join(capture_roots))}</p>
+        <p><strong>Data capture:</strong> {html.escape(str(report.get('data_capture_mode', 'boundary_only')))}；捕获到返回前局部变量的方法数：{html.escape(str((report.get('data_capture_summary') or {}).get('nodes_with_frame_locals', 0)))}</p>
         <p><strong>Exclude:</strong> 已配置 {len(report['exclude'])} 个 report-only 展示规则</p>
         <p><strong>Exclude 语义:</strong> report_only，只影响 HTML/Markdown 展示，不影响真实 input/output 捕获；本报告展示已隐藏 {hidden_count} 个 exclude 命中节点，完整链路仍保留在 request_trace.json。</p>
         <p><strong>Status:</strong> {report['response']['status_code']}</p>
@@ -1861,12 +2359,14 @@ async def amain(args: argparse.Namespace) -> int:
     response_status = 0
     response_body: Any = None
     request_error: dict[str, Any] | None = None
+    previous_profile = install_frame_data_capture()
     try:
         response_status, response_body = await run_request(app, url, method, headers, payload)
     except Exception as exc:
         request_error = safe_serialize(exc)
         _patch_warnings.append(traceback.format_exc(limit=20))
     finally:
+        restore_frame_data_capture(previous_profile)
         _roots_var.reset(roots_token)
         _stack_var.reset(stack_token)
 
@@ -1886,6 +2386,8 @@ async def amain(args: argparse.Namespace) -> int:
         },
         "include": list(_include),
         "capture_roots": list(_capture_roots),
+        "data_capture_mode": "boundary_and_line_frame_locals",
+        "local_snapshot_limit": MAX_LOCAL_SNAPSHOTS,
         "exclude": list(_exclude),
         "exclude_semantics": "report_only",
         "patched_count": patched_count,
@@ -1908,6 +2410,7 @@ async def amain(args: argparse.Namespace) -> int:
         "out_dir": str(out_dir),
         "patched_count": patched_count,
         "capture_roots": list(_capture_roots),
+        "data_capture_mode": "boundary_and_line_frame_locals",
         "exclude_semantics": "report_only",
         "status_code": response_status,
         "root_count": len(roots),
